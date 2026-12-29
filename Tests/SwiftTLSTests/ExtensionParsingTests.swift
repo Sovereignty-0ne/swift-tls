@@ -680,6 +680,28 @@ class ExtensionParsingTests: XCTestCase {
         try self.assertIncrementalRead(expected: .alpn(ext), readFunction: { try $0.readExtension(messageType: .encryptedExtensions, helloRetryRequest: false) })
     }
 
+    func testALPNClientHelloEmptyProtocolNameFailsToParse() throws {
+        // RFC 7301 ProtocolName is opaque<1..2^8-1>.
+        let ext = Extension.ApplicationLayerProtocolNegotiation.offer(["a protocol", ""])
+
+        self.buffer.writeExtension(.alpn(ext))
+
+        XCTAssertThrowsError(try self.buffer.readExtension(messageType: .clientHello, helloRetryRequest: false)) { error in
+            XCTAssertEqual(error as? TLSError, .invalidApplicationProtocol)
+        }
+    }
+
+    func testALPNEncryptedExtensionsEmptyProtocolNameFailsToParse() throws {
+        // RFC 7301 ProtocolName is opaque<1..2^8-1>.
+        let ext = Extension.ApplicationLayerProtocolNegotiation.selection("")
+
+        self.buffer.writeExtension(.alpn(ext))
+
+        XCTAssertThrowsError(try self.buffer.readExtension(messageType: .encryptedExtensions, helloRetryRequest: false)) { error in
+            XCTAssertEqual(error as? TLSError, .invalidApplicationProtocol)
+        }
+    }
+
     func testALPN_failsToParseInAllOtherMessages() throws {
         let ext = Extension.ApplicationLayerProtocolNegotiation.offer(["a protocol", "anotha one"])
 
@@ -964,6 +986,30 @@ class ExtensionParsingTests: XCTestCase {
         XCTAssertThrowsError(try self.buffer.readExtension(messageType: .clientHello, helloRetryRequest: false))
     }
 
+    /// A trailing identity whose `obfuscated_ticket_age` is omitted so that the identities
+    /// vector ends exactly on the age boundary must be rejected, not silently dropped.
+    func testPreSharedKeyClientHello_rejectsTrailingIdentityTruncatedAtAgeBoundary() throws {
+        let identityA: [UInt8] = Array("identityA".utf8)
+        let identityB: [UInt8] = Array("identityB".utf8)
+
+        var identities: [UInt8] = []
+        identities += [0x00, UInt8(identityA.count)] + identityA + [0x00, 0x00, 0x00, 0x01]
+        // Trailing entry: identity vector only, the 4 age bytes are omitted.
+        identities += [0x00, UInt8(identityB.count)] + identityB
+
+        var binders: [UInt8] = []
+        binders += [32] + Array(repeatElement(0xab, count: 32))
+
+        var extensionData: [UInt8] = []
+        extensionData += [UInt8(identities.count >> 8), UInt8(identities.count & 0xff)] + identities
+        extensionData += [UInt8(binders.count >> 8), UInt8(binders.count & 0xff)] + binders
+
+        self.buffer.writeExtensionType(.preSharedKey)
+        self.buffer.writeVariableLengthVector(lengthFieldType: UInt16.self) { $0.writeBytes(extensionData) }
+
+        XCTAssertThrowsError(try self.buffer.readExtension(messageType: .clientHello, helloRetryRequest: false))
+    }
+
     func testPreSharedKeyServerHello() throws {
         let ext = Extension.PreSharedKey.serverHello(0xffff)
 
@@ -1118,6 +1164,33 @@ class ExtensionParsingTests: XCTestCase {
         )
     }
 
+    func testParsingServerNameWithTruncatedNonHostNameEntry() throws {
+        // RFC 6066 section 3: a NameType 1 entry declaring 0xffff bytes with none present.
+        var serializedExt = ByteBuffer(bytes: [0x00, 0x00, 0x00, 0x0b, 0x00, 0x09, 0x00, 0x00, 0x03, 0x05, 0x06, 0x07, 0x01, 0xff, 0xff])
+
+        XCTAssertThrowsError(try serializedExt.readExtension(messageType: .clientHello, helloRetryRequest: false)) { error in
+            XCTAssertEqual(error as? TLSError, .truncatedMessage)
+        }
+    }
+
+    func testParsingServerNameWithTruncatedNonHostNameEntryFollowedByBytes() throws {
+        // As above, with trailing bytes that must not be reinterpreted as entry structure.
+        var serializedExt = ByteBuffer(bytes: [0x00, 0x00, 0x00, 0x0d, 0x00, 0x0b, 0x00, 0x00, 0x03, 0x05, 0x06, 0x07, 0x05, 0xff, 0xff, 0xab, 0xcd])
+
+        XCTAssertThrowsError(try serializedExt.readExtension(messageType: .clientHello, helloRetryRequest: false)) { error in
+            XCTAssertEqual(error as? TLSError, .truncatedMessage)
+        }
+    }
+
+    func testParsingServerNameWithOnlyATruncatedNonHostNameEntry() throws {
+        // A truncation, not a missing host_name, so it matches the host_name path's error.
+        var serializedExt = ByteBuffer(bytes: [0x00, 0x00, 0x00, 0x05, 0x00, 0x03, 0x01, 0xff, 0xff])
+
+        XCTAssertThrowsError(try serializedExt.readExtension(messageType: .clientHello, helloRetryRequest: false)) { error in
+            XCTAssertEqual(error as? TLSError, .truncatedMessage)
+        }
+    }
+
     func testServerNameEncryptedExtensions() throws {
         let ext = Extension.ServerName.encryptedExtensions
 
@@ -1246,6 +1319,30 @@ class ExtensionParsingTests: XCTestCase {
             }
         }
     }
+
+    /// An extensions block ending in a bare extension type, with its length field omitted, must
+    /// be rejected. The stray type bytes have to stay unconsumed so the enclosing vector sees
+    /// them as trailing data instead of reading the truncation as a clean end of the list.
+    func testExtensions_rejectsTrailingExtensionTypeWithoutLengthField() throws {
+        // One well-formed (unknown, empty) extension, then two stray type bytes.
+        let extensionsBlock: [UInt8] = [0xff, 0xff, 0x00, 0x00] + [0x00, 0x2b]
+        self.buffer.writeVariableLengthVector(lengthFieldType: UInt16.self) { $0.writeBytes(extensionsBlock) }
+
+        var copy = self.buffer!
+        XCTAssertThrowsError(try copy.readExtensions(messageType: .clientHello, helloRetryRequest: false)) { error in
+            XCTAssertEqual(error as? TLSError, .excessBytes)
+        }
+    }
+
+    /// An extension truncated after its type bytes must not consume them, so that the caller's
+    /// terminating `nil` stays distinguishable from a clean end of the extensions list.
+    func testExtension_truncatedAfterTypeDoesNotConsumeTypeBytes() throws {
+        self.buffer.writeBytes([0x00, 0x2b])
+
+        var copy = self.buffer!
+        XCTAssertNil(try copy.readExtension(messageType: .clientHello, helloRetryRequest: false))
+        XCTAssertEqual(copy.readableBytes, 2)
+    }
 }
 
 // Availability due to `RawSpan`
@@ -1254,6 +1351,12 @@ extension ByteBuffer {
     mutating func readExtension(messageType: HandshakeType, helloRetryRequest: Bool) throws(TLSError) -> Extension? {
         try withInputBuffer { inputBuffer throws(TLSError) in
             try inputBuffer.readExtension(messageType: messageType, helloRetryRequest: helloRetryRequest)
+        }
+    }
+
+    mutating func readExtensions(messageType: HandshakeType, helloRetryRequest: Bool) throws(TLSError) -> [Extension]? {
+        try withInputBuffer { inputBuffer throws(TLSError) in
+            try inputBuffer.readExtensions(messageType: messageType, helloRetryRequest: helloRetryRequest)
         }
     }
 }

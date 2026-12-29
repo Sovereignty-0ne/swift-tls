@@ -355,7 +355,7 @@ extension ServerHandshakeState {
             configuration: ServerHandshakeStateMachine.Configuration
         ) {
             self.configuration = configuration
-            self.keyScheduler = ServerSessionKeyManager()
+            self.keyScheduler = ServerSessionKeyManager(keyLogCallback: configuration.keyLogCallback)
             self.epsks = configuration.epsks
             self.externalPSKSelectionCallback = configuration.epskSelectionCallback
             self.transportIsQUIC = configuration.transportIsQUIC
@@ -482,6 +482,14 @@ extension ServerHandshakeState {
                     if !useRawEPSKs {
                         // check if offered psk is an imported psk
                         if let importedIdentity = ImportedIdentity.getImportedIdentity(serialized: pskIdentity.identity.readableBytesSpan) {
+                            // We only ever derive for `externalPSKKDF`, so an identity imported
+                            // for a different KDF resolves to a different key and could only fail
+                            // binder verification.
+                            guard importedIdentity.targetKDF == externalPSKKDF.rawValue else {
+                                logger.debug("skipping offered psk imported for a different KDF")
+                                continue
+                            }
+
                             for supportedPSK in serverSupportedPSKs {
                                 // this checks the full serialized identity including KDF, context, and external identity
                                 if supportedPSK.identity == pskIdentity.identity {
@@ -495,6 +503,8 @@ extension ServerHandshakeState {
                             // if it didn't match a pre-imported psk, store it to later pass to the external psk selection callback (if set)
                             offeredEPSKs.append(SwiftOfferedEPSK(external_identity: importedIdentity.externalIdentity, context: importedIdentity.context))
                             offeredEPSKIndices.append(UInt16(i))
+                        } else {
+                            logger.debug("skipping offered psk whose identity is not a valid imported identity")
                         }
                     } else {
                         // check if offered psk is a raw psk
@@ -594,6 +604,19 @@ extension ServerHandshakeState {
             }
         }
 
+        /// RFC 9846 section 9.2: `signature_algorithms` is REQUIRED for certificate
+        /// authentication, and a server that does not receive a required extension MUST abort
+        /// the handshake with `missing_extension`.
+        func validateSignatureAlgorithms(pskNegotiated: Bool) throws(TLSError) {
+            guard !pskNegotiated else {
+                return
+            }
+            guard clientOfferedSignatureAlgs != nil else {
+                logger.error("client hello missing required signature_algorithms extension")
+                throw TLSError.missingExtension
+            }
+        }
+
         func negotiateSignatureAlgorithm() throws(TLSError) -> SignatureScheme? {
             // negotiate signature algorithm
             if let clientOfferedSignatureAlgs {
@@ -610,7 +633,9 @@ extension ServerHandshakeState {
                 }
                 return negotiatedSignatureAlgorithm
             } else {
-                // default to server preferred signature algorithm if client did not send signature_algorithm extension
+                // The client omitted the extension. If this handshake still needs a certificate,
+                // `validateSignatureAlgorithms` aborts it shortly after this returns and the value
+                // is discarded; a psk handshake signs nothing and never reads it.
                 return serverSupportedSignatureAlgs[0]
             }
         }
@@ -923,6 +948,10 @@ extension ServerHandshakeState {
             let externalPSKKDF = try TLSKDFIdentifier.cipherSuiteToKDFIdentifier(cipherSuite: negotiatedCipherSuite)
             let negotiatedPSKResult = try clientHelloVerifier.negotiatePSK(externalPSKKDF: externalPSKKDF)
 
+            // Now that psk negotiation has settled, a handshake still heading for certificate
+            // authentication must have offered `signature_algorithms`.
+            try clientHelloVerifier.validateSignatureAlgorithms(pskNegotiated: negotiatedPSKResult != nil)
+
             let alpnSelectionResult = try clientHelloVerifier.getALPNSelection(selfALPN: idleState.configuration.alpn)
 
             // Check conditions for early data:
@@ -973,7 +1002,7 @@ extension ServerHandshakeState {
 
             var keyScheduler = idleState.keyScheduler
 
-            try keyScheduler.postClientHello(clientHelloBytes: clientHelloBytes, negotiatedPSK: negotiatedPSKResult?.negotiatedPSK, binderValue: negotiatedPSKResult?.binderValue, bindersArrayLength: negotiatedPSKResult?.bindersArrayLength, useRawEPSKs: idleState.configuration.useRawEPSKs)
+            try keyScheduler.postClientHello(clientHelloBytes: clientHelloBytes, clientRandom: clientHello.random, negotiatedPSK: negotiatedPSKResult?.negotiatedPSK, binderValue: negotiatedPSKResult?.binderValue, bindersArrayLength: negotiatedPSKResult?.bindersArrayLength, useRawEPSKs: idleState.configuration.useRawEPSKs)
 
             let newState = Self(
                 originalState: idleState,
